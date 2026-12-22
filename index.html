@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1a56db">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<title>Inspeção Predial</title>
+<script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,sans-serif;background:#f3f4f6;color:#1f2937;line-height:1.5}
+header{background:#1a56db;color:#fff;padding:14px 16px;font-weight:700;font-size:1.2rem}
+main{max-width:560px;margin:0 auto;padding:16px 16px 110px}
+button,input,textarea,.tile{font:inherit;border-radius:10px}
+.btn{display:block;width:100%;min-height:50px;margin-top:10px;border:2px solid #1a56db;background:#fff;color:#1a56db;font-weight:600}
+.pri{background:#1a56db;color:#fff}
+.row{display:flex;gap:8px;align-items:center}
+.item{background:#fff;padding:12px;border-radius:10px;margin-top:10px}
+.item span{flex:1}
+label{display:block;font-weight:600;font-size:.9rem;margin:14px 0 4px}
+input:not([type=checkbox]),textarea{width:100%;padding:12px;border:2px solid #d1d5db;background:#fff}
+textarea{min-height:90px}
+.opts{display:flex;flex-wrap:wrap;gap:8px}
+.opts button,.opts label{padding:10px 14px;border:2px solid #d1d5db;background:#fff;margin:0;border-radius:10px}
+.opts .on{background:#1a56db;border-color:#1a56db;color:#fff}
+#tabs{display:flex;gap:4px;overflow-x:auto;position:sticky;top:0;background:#f3f4f6;padding:8px 0;z-index:2}
+#tabs button{flex:1;padding:10px 6px;border:0;background:#fff}
+#tabs .on{background:#1a56db;color:#fff}
+#grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}
+.tile{position:relative;aspect-ratio:1;background:#e5e7eb;overflow:hidden}
+.tile img{width:100%;height:100%;object-fit:cover}
+.tile button{position:absolute;top:4px;right:4px;width:32px;height:32px;border:0;background:#000b;color:#fff}
+#bar{position:fixed;left:0;right:0;bottom:0;background:#fff;padding:0 16px calc(10px + env(safe-area-inset-bottom))}
+.overlay{position:fixed;inset:0;background:#000a;z-index:9;display:flex;align-items:center;justify-content:center;padding:16px}
+.box{background:#fff;color:#1f2937;border-radius:14px;padding:18px;width:100%;max-width:440px;max-height:90vh;overflow:auto;overflow-wrap:anywhere}
+.overlay>img{max-width:100%;max-height:100%}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>🏗️ Inspeção Predial</header>
+<main>
+  <section id="home">
+    <button class="btn pri" onclick="nova()">＋ Nova ficha</button>
+    <div id="list"></div>
+    <button class="btn" onclick="gerar('pdf',true)">PDF de todas as fichas</button>
+    <button class="btn" onclick="gerar('zip',true)">Excel + fotos de todas (ZIP)</button>
+    <button class="btn" onclick="github()">Backup dos textos no GitHub</button>
+  </section>
+  <section id="form" hidden>
+    <button class="btn" onclick="goHome()">← Voltar</button>
+    <div id="tabs"></div>
+    <div id="fields"></div>
+  </section>
+</main>
+<div id="bar" class="row" hidden>
+  <button class="btn" onclick="if(save())msg('Ficha salva neste aparelho.')">💾 Salvar</button>
+  <button class="btn pri" onclick="menu()">📤 Enviar</button>
+</div>
+<input type="file" id="cam" accept="image/*" capture="environment" hidden>
+<input type="file" id="gal" accept="image/*" multiple hidden>
+
+<script>
+const KEY = 'inspecao_predial_fichas_v2', OPEN = 'inspecao_aberta';
+const MAX_DIM = 2048, QUALITY = 0.85; // aumente se precisar de mais detalhe
+const SECOES = [
+  ['Identificação', 'nomeSistema:Nome do sistema|descricao*:Descrição do sistema|finalidade*:Finalidade do sistema|normas*:Normas técnicas aplicáveis|vidaUtil:Vida útil prevista'],
+  ['Checklist', 'idade:Idade do sistema / edificação|identificacaoProblema*:Identificação do problema|tipo:Tipo|subsistema:Sub-sistema|problema:Problema|causa*:Causa do problema|condicoes*:Condições observadas|local:Local|desempenho:Desempenho|exposicao:Exposição ambiental|urgencia:Grau de urgência|observacoes*:Observações (patologias e causas)|causas:Causas relacionadas|solucoes*:Possíveis soluções'],
+  ['Manutenção', 'cuidados*:Cuidados de uso e manutenção|inspecao*:Inspeção prevista|recomendacoes*:Recomendações técnicas'],
+  ['Garantia', 'garantia*:Garantia declarada|perdaGarantia*:Condições de perda de garantia']
+].map(([t, c]) => [t, c.split('|').map(x => { const [k, l] = x.split(':'); return [k.replace('*', ''), l, k.endsWith('*')]; })]);
+const OPTS = { urgencia: ['Baixa','Média','Alta','Crítica','Não avaliado'], causas: ['Projeto','Execução','Materiais','Manutenção'] };
+
+let fichas = [], cur = null, db, timer, urls = [], seq = 0;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const val = (f, k) => Array.isArray(f[k]) ? f[k].join(', ') : String(f[k] || '');
+const dataDe = f => new Date(f.updatedAt || f.createdAt).toLocaleString('pt-BR');
+const hoje = () => new Date().toISOString().slice(0, 10);
+
+// ---------- armazenamento ----------
+function persist() {
+  try { localStorage.setItem(KEY, JSON.stringify(fichas)); return true; }
+  catch (e) { msg('Não foi possível salvar: armazenamento cheio ou bloqueado.'); return false; }
+}
+function tx(mode, fn) {
+  return new Promise((ok, fail) => {
+    const t = db.transaction('fotos', mode), r = fn(t.objectStore('fotos'));
+    t.oncomplete = () => ok(r.result);
+    t.onerror = t.onabort = () => fail(t.error);
+  });
+}
+const getPhoto = id => tx('readonly', s => s.get(id));
+const delPhoto = id => tx('readwrite', s => s.delete(id));
+function resize(blob, max, q) {
+  return new Promise((ok, fail) => {
+    const url = URL.createObjectURL(blob), img = new Image();
+    img.onload = () => {
+      const k = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      c.toBlob(b => { c.width = c.height = 0; b ? ok(b) : fail(new Error('Falha na imagem')); }, 'image/jpeg', q);
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); fail(new Error('Formato não suportado')); };
+    img.src = url;
+  });
+}
+async function storePhoto(blob) {
+  const full = await resize(blob, MAX_DIM, QUALITY);
+  const rec = { full, thumb: await resize(full, 240, 0.7) };
+  const id = uid();
+  await tx('readwrite', s => s.put(rec, id));
+  return id;
+}
+
+// ---------- telas ----------
+function msg(text) {
+  modal(`<p>${esc(text)}</p><button class="btn pri" data-a="x">OK</button>`);
+}
+function modal(html, actions = {}) {
+  const m = document.createElement('div');
+  m.className = 'overlay';
+  m.innerHTML = `<div class="box">${html}</div>`;
+  m.onclick = e => {
+    const a = e.target.dataset.a;
+    if (a === 'x') m.remove();
+    else if (actions[a]) actions[a](m);
+  };
+  document.body.appendChild(m);
+  return m;
+}
+const busy = () => modal('<p>Processando, aguarde...</p>');
+
+function list() {
+  $('list').innerHTML = fichas.map((f, i) => `<div class="item row">
+    <span onclick="openFicha(${i})"><b>${esc(f.nomeSistema || 'Sem nome')}</b><br><small>${dataDe(f)} · ${(f.fotos || []).length} foto(s)</small></span>
+    <button class="btn" style="width:56px" onclick="excluir(${i})">🗑</button></div>`).join('') || '<p class="item">Nenhuma ficha criada.</p>';
+}
+function nova() {
+  fichas.push({ id: uid(), createdAt: new Date().toISOString(), causas: [], fotos: [] });
+  persist();
+  openFicha(fichas.length - 1);
+}
+async function excluir(i) {
+  if (!confirm('Excluir esta ficha e suas fotos?')) return;
+  const [f] = fichas.splice(i, 1);
+  persist(); list();
+  for (const id of f.fotos || []) await delPhoto(id);
+}
+function openFicha(i) {
+  cur = fichas[i];
+  cur.fotos ||= []; cur.causas ||= [];
+  localStorage.setItem(OPEN, cur.id);
+  $('fields').innerHTML = SECOES.map(([, campos], n) => `<div class="page">${campos.map(([k, l, big]) => {
+    if (OPTS[k]) return `<label>${l}</label><div class="opts" data-k="${k}">${OPTS[k].map(o =>
+      `<button type="button" class="${[].concat(cur[k]).includes(o) ? 'on' : ''}">${o}</button>`).join('')}</div>`;
+    return `<label>${l}</label>` + (big ? `<textarea data-k="${k}">${esc(cur[k])}</textarea>` : `<input data-k="${k}" value="${esc(cur[k])}">`);
+  }).join('')}${n === 1 ? `<label>Fotografias</label><div class="row">
+    <button class="btn pri" onclick="camera()">📷 Câmera</button>
+    <button class="btn" onclick="$('gal').click()">🖼 Galeria</button></div><div id="grid"></div>` : ''}</div>`).join('');
+  $('home').hidden = true; $('form').hidden = $('bar').hidden = false;
+  tab(0); photos(); scrollTo(0, 0);
+}
+function tab(n) {
+  $('tabs').innerHTML = SECOES.map(([t], i) => `<button class="${i === n ? 'on' : ''}" onclick="tab(${i})">${t}</button>`).join('');
+  document.querySelectorAll('.page').forEach((p, i) => p.hidden = i !== n);
+}
+function save() {
+  if (!cur) return true;
+  document.querySelectorAll('#fields [data-k]').forEach(el => {
+    const k = el.dataset.k;
+    if (!OPTS[k]) { cur[k] = el.value.trim(); return; }
+    const on = [...el.querySelectorAll('.on')].map(b => b.textContent);
+    cur[k] = k === 'causas' ? on : on[0] || '';
+  });
+  cur.updatedAt = new Date().toISOString();
+  return persist();
+}
+function goHome() {
+  save(); cur = null;
+  localStorage.removeItem(OPEN);
+  $('home').hidden = false; $('form').hidden = $('bar').hidden = true;
+  list();
+}
+
+// ---------- fotos ----------
+async function addFiles(e) {
+  const files = [...e.target.files], f = cur;
+  e.target.value = '';
+  if (!files.length || !f) return;
+  save();
+  const m = busy();
+  let falhas = 0;
+  for (let i = 0; i < files.length; i++) { // uma por vez, para não estourar a memória
+    m.querySelector('p').textContent = `Foto ${i + 1} de ${files.length}`;
+    try { f.fotos.push(await storePhoto(files[i])); if (!persist()) break; }
+    catch (err) { console.error(err); falhas++; }
+  }
+  m.remove(); photos();
+  if (falhas) msg(`${falhas} foto(s) não foram salvas. Verifique o espaço livre e use JPG.`);
+}
+async function photos() {
+  const s = ++seq, f = cur;
+  const recs = await Promise.all(f.fotos.map(id => getPhoto(id).catch(() => null)));
+  if (s !== seq || !cur) return;
+  urls.forEach(u => URL.revokeObjectURL(u));
+  urls = recs.map(r => r ? URL.createObjectURL(r.thumb) : '');
+  $('grid').innerHTML = urls.map((u, i) => `<div class="tile">
+    <img src="${u}" alt="Foto ${i + 1}" loading="lazy" onclick="ver(${i})">
+    <button onclick="tirar(${i})">✕</button></div>`).join('');
+}
+async function ver(i) {
+  const url = URL.createObjectURL((await getPhoto(cur.fotos[i])).full);
+  const m = modal('');
+  m.innerHTML = `<img src="${url}" alt="Foto ampliada">`;
+  m.onclick = () => { m.remove(); URL.revokeObjectURL(url); };
+}
+async function tirar(i) {
+  if (!confirm('Remover esta foto?')) return;
+  const [id] = cur.fotos.splice(i, 1);
+  persist(); await delPhoto(id); photos();
+}
+
+// ---------- câmera dentro do app ----------
+async function camera() {
+  const f = cur;
+  save();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 2560 }, height: { ideal: 1440 } } });
+  } catch (e) {
+    return msg('Não foi possível abrir a câmera. Permita o acesso nas configurações do site, ou use a Galeria.');
+  }
+  const m = document.createElement('div');
+  m.className = 'overlay';
+  m.style.cssText = 'flex-direction:column;background:#000;color:#fff';
+  m.innerHTML = `<video autoplay playsinline muted style="width:100%;flex:1;min-height:0;object-fit:contain"></video>
+    <p>Toque em Fotografar</p>
+    <button class="btn pri">📷 Fotografar</button><button class="btn">Concluir</button>`;
+  document.body.appendChild(m);
+  const video = m.querySelector('video'), info = m.querySelector('p'), [shot, done] = m.querySelectorAll('button');
+  video.srcObject = stream;
+  let total = 0, job = Promise.resolve();
+  const close = async () => {
+    document.removeEventListener('visibilitychange', hidden);
+    shot.disabled = done.disabled = true;
+    await job;
+    stream.getTracks().forEach(t => t.stop());
+    m.remove(); photos();
+  };
+  const hidden = () => { if (document.hidden) close(); };
+  document.addEventListener('visibilitychange', hidden);
+  done.onclick = close;
+  shot.onclick = () => {
+    if (!video.videoWidth) return;
+    shot.disabled = true;
+    job = (async () => {
+      const c = document.createElement('canvas');
+      c.width = video.videoWidth; c.height = video.videoHeight;
+      c.getContext('2d').drawImage(video, 0, 0);
+      try {
+        const blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.92));
+        f.fotos.push(await storePhoto(blob));
+        if (!persist()) throw new Error('sem espaço');
+        info.textContent = `${++total} foto(s) salva(s)`;
+      } catch (e) { info.textContent = 'Falha ao salvar. Verifique o espaço livre.'; }
+      c.width = c.height = 0;
+      shot.disabled = false;
+    })();
+  };
+}
+
+// ---------- relatórios ----------
+async function small(id) {
+  const blob = await resize((await getPhoto(id)).full, 1280, 0.75);
+  const bmp = await createImageBitmap(blob), w = bmp.width, h = bmp.height;
+  bmp.close();
+  return { bytes: new Uint8Array(await blob.arrayBuffer()), w, h };
+}
+async function pdf(list) {
+  const doc = new jspdf.jsPDF();
+  let y;
+  const write = (text, size = 10, bold = false) => {
+    doc.setFontSize(size).setFont('helvetica', bold ? 'bold' : 'normal');
+    for (const line of doc.splitTextToSize(text, 180)) {
+      if (y > 282) { doc.addPage(); y = 18; }
+      doc.text(line, 15, y); y += size * 0.5;
+    }
+  };
+  for (let n = 0; n < list.length; n++) {
+    const f = list[n];
+    if (n) doc.addPage();
+    y = 18;
+    write('Inspeção Predial: ' + (f.nomeSistema || 'Sem nome'), 15, true);
+    write('Data: ' + dataDe(f), 9);
+    for (const [t, campos] of SECOES) {
+      y += 4; write(t, 12, true);
+      for (const [k, l] of campos) if (val(f, k)) { write(l + ':', 10, true); write(val(f, k)); y += 1.5; }
+    }
+    const fotos = f.fotos || [];
+    for (let i = 0; i < fotos.length; i++) {
+      if (i % 2 === 0) { doc.addPage(); y = 15; }
+      const p = await small(fotos[i]), k = Math.min(180 / p.w, 122 / p.h);
+      doc.setFontSize(9).text(`Foto ${i + 1}`, 15, y);
+      doc.addImage(p.bytes, 'JPEG', 15, y + 2, p.w * k, p.h * k);
+      y += 135;
+    }
+  }
+  return doc.output('blob');
+}
+async function word([f]) {
+  const d = docx, P = o => new d.Paragraph(o);
+  const c = [P({ text: 'Inspeção Predial: ' + (f.nomeSistema || 'Sem nome'), heading: d.HeadingLevel.HEADING_1 }), P({ text: 'Data: ' + dataDe(f) })];
+  for (const [t, campos] of SECOES) {
+    c.push(P({ text: t, heading: d.HeadingLevel.HEADING_2 }));
+    for (const [k, l] of campos) if (val(f, k)) {
+      c.push(P({ children: [new d.TextRun({ text: l + ':', bold: true })] }));
+      val(f, k).split('\n').forEach(text => c.push(P({ text })));
+    }
+  }
+  for (const id of f.fotos) {
+    const p = await small(id), k = Math.min(550 / p.w, 420 / p.h);
+    c.push(P({ children: [new d.ImageRun({ data: p.bytes, transformation: { width: Math.round(p.w * k), height: Math.round(p.h * k) } })] }));
+  }
+  return d.Packer.toBlob(new d.Document({ sections: [{ children: c }] }));
+}
+async function zipar(list) {
+  const zip = new JSZip(), rows = [];
+  for (let n = 0; n < list.length; n++) {
+    const f = list[n], row = {}, fotos = f.fotos || [];
+    SECOES.forEach(([, campos]) => campos.forEach(([k, l]) => row[l] = val(f, k).slice(0, 32000)));
+    const pasta = `fotos/ficha_${String(n + 1).padStart(2, '0')}`;
+    rows.push({ ...row, 'Pasta das fotos': pasta, 'Qtd. fotos': fotos.length, 'Data': dataDe(f) });
+    for (let i = 0; i < fotos.length; i++) zip.file(`${pasta}/foto_${String(i + 1).padStart(3, '0')}.jpg`, (await getPhoto(fotos[i])).full);
+  }
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Fichas');
+  zip.file('fichas.xlsx', XLSX.write(wb, { bookType: 'xlsx', type: 'array' }));
+  return zip.generateAsync({ type: 'blob' });
+}
+
+// ---------- enviar ----------
+function menu() {
+  save();
+  modal(`<b>Enviar ficha</b>
+    <button class="btn pri" data-a="pdf">PDF com fotos</button>
+    <button class="btn" data-a="docx">Word (.docx) com fotos</button>
+    <button class="btn" data-a="zip">Excel + fotos (ZIP)</button>
+    <button class="btn" data-a="fotos">Só as fotos (lotes de 10)</button>
+    <button class="btn" data-a="x">Cancelar</button>`, {
+    pdf: m => { m.remove(); gerar('pdf'); },
+    docx: m => { m.remove(); gerar('docx'); },
+    zip: m => { m.remove(); gerar('zip'); },
+    fotos: m => { m.remove(); lote(0); }
+  });
+}
+async function gerar(ext, todas) {
+  const alvo = todas ? fichas : [cur];
+  if (!alvo.length) return msg('Não há fichas para exportar.');
+  const m = busy();
+  try {
+    const make = { pdf, docx: word, zip: zipar }[ext];
+    const type = { pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', zip: 'application/zip' }[ext];
+    const nome = todas ? 'completo' : (alvo[0].nomeSistema || 'ficha').replace(/[^\p{L}\p{N}]+/gu, '_');
+    pronto([new File([await make(alvo)], `Inspecao_${nome}_${hoje()}.${ext}`, { type })]);
+  } catch (e) {
+    console.error(e); msg('Erro ao gerar o arquivo: ' + e.message);
+  } finally { m.remove(); }
+}
+async function lote(ini) {
+  const files = [];
+  if (!cur.fotos.length) return msg('Esta ficha não tem fotos.');
+  for (let i = ini; i < Math.min(ini + 10, cur.fotos.length); i++)
+    files.push(new File([(await getPhoto(cur.fotos[i])).full], `foto_${i + 1}.jpg`, { type: 'image/jpeg' }));
+  pronto(files, ini + 10 < cur.fotos.length ? ini + 10 : null);
+}
+function baixar(file) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file); a.download = file.name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+// O compartilhamento exige um toque novo: gerar o arquivo demora e o toque anterior expira
+function pronto(files, prox = null) {
+  const pode = !!navigator.canShare?.({ files });
+  modal(`<b>Pronto: ${esc(files.length > 1 ? files.length + ' fotos' : files[0].name)}</b>
+    ${pode ? '<button class="btn pri" data-a="share">Compartilhar agora</button>'
+      : '<p>Este navegador não envia este tipo de arquivo direto. Baixe e anexe no WhatsApp como Documento.</p>'}
+    <button class="btn" data-a="down">Baixar</button>
+    ${prox !== null ? '<button class="btn" data-a="next">Próximo lote</button>' : ''}
+    <button class="btn" data-a="x">Fechar</button>`, {
+    share: () => navigator.share({ files }).catch(e => { if (e.name !== 'AbortError') msg('O envio falhou. Use o botão Baixar.'); }),
+    down: () => files.forEach(baixar),
+    next: m => { m.remove(); lote(prox); }
+  });
+}
+function github() {
+  modal(`<b>Backup dos textos (sem fotos)</b>
+    <label>Usuário</label><input id="ghU"><label>Repositório</label><input id="ghR">
+    <label>Branch</label><input id="ghB" value="main">
+    <label>Token (não é gravado)</label><input id="ghT" type="password">
+    <button class="btn pri" data-a="send">Enviar</button><button class="btn" data-a="x">Fechar</button>`, {
+    send: async m => {
+      const [u, r, b, t] = ['ghU', 'ghR', 'ghB', 'ghT'].map(i => $(i).value.trim());
+      if (!u || !r || !t) return msg('Preencha usuário, repositório e token.');
+      try {
+        const res = await fetch(`https://api.github.com/repos/${u}/${r}/contents/fichas/fichas_${Date.now()}.json`, {
+          method: 'PUT', headers: { Authorization: `Bearer ${t}` },
+          body: JSON.stringify({ message: 'Backup das fichas', branch: b || 'main', content: btoa(unescape(encodeURIComponent(JSON.stringify(fichas)))) })
+        });
+        if (!res.ok) throw new Error((await res.json()).message);
+        m.remove(); msg('Backup enviado.');
+      } catch (e) { msg('Erro no GitHub: ' + e.message); }
+    }
+  });
+}
+
+// ---------- início ----------
+async function init() {
+  try {
+    fichas = JSON.parse(localStorage.getItem(KEY)) || [];
+    db = await new Promise((ok, fail) => {
+      const r = indexedDB.open('inspecao_fotos', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('fotos');
+      r.onsuccess = () => ok(r.result);
+      r.onerror = () => fail(r.error);
+    });
+  } catch (e) {
+    $('home').hidden = true;
+    return msg('Não foi possível abrir os dados salvos. Saia do modo anônimo e recarregue.');
+  }
+  navigator.storage?.persist?.();
+  // migra as fotos antigas (base64) para o IndexedDB
+  for (const f of fichas) for (let i = 0; i < (f.fotos || []).length; i++) {
+    if (!f.fotos[i].startsWith('data:')) continue;
+    try { f.fotos[i] = await storePhoto(await (await fetch(f.fotos[i])).blob()); persist(); }
+    catch (e) { console.warn(e); }
+  }
+  $('cam').onchange = $('gal').onchange = addFiles;
+  $('fields').addEventListener('click', e => {
+    const box = e.target.closest('.opts');
+    if (!box || e.target.tagName !== 'BUTTON') return;
+    if (box.dataset.k === 'urgencia') box.querySelectorAll('button').forEach(b => b !== e.target && b.classList.remove('on'));
+    e.target.classList.toggle('on');
+    save();
+  });
+  $('fields').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(save, 500); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) save(); });
+  // se o celular recarregar a página ao usar a câmera, reabre a ficha
+  const i = fichas.findIndex(f => f.id === localStorage.getItem(OPEN));
+  if (i >= 0) { openFicha(i); tab(1); } else list();
+}
+init();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
